@@ -569,7 +569,7 @@ def _check_idle_connection():
         url = _CONNECTION_URL
     try:
         # A 404 or 405 still means a legacy server answered.
-        response = requests.head(f"{url}/", timeout=2)
+        response = requests.get(f"{url}/", timeout=2)
         if response.status_code not in (502, 503, 504):
             return
     except requests.exceptions.RequestException:
