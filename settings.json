@@ -1,0 +1,8 @@
+{
+  "enabled": true,
+  "emoji_sfx": true,
+  "api_url": "http://127.0.0.1:7000",
+  "narrator_ref_audio": "Narrator.wav",
+  "quotes_ref_audio": "Speaker.wav",
+  "playback_speed": 1.25
+}
