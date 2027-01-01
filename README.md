@@ -8,7 +8,15 @@
 
 Read chat replies aloud with separate voices for narration and dialogue.
 
-[![Chatterbox Extension Demo](https://img.youtube.com/vi/bvw3M4USr84/maxresdefault.jpg)](https://youtu.be/bvw3M4USr84)
+<div align="center">
+  <a href="https://youtu.be/bvw3M4USr84">
+    <img src="https://img.youtube.com/vi/bvw3M4USr84/maxresdefault.jpg" alt="Chatterbox Extension Demo" width="800">
+  </a>
+  <br>
+  <a href="https://youtu.be/bvw3M4USr84">
+    <strong>▶ Watch Demo on YouTube</strong>
+  </a>
+</div>
 
 ## What's included
 
