@@ -4,6 +4,8 @@
   </a>
 </div>
 
+[![Chatterbox Extension Demo](https://img.youtube.com/vi/bvw3M4USr84/maxresdefault.jpg)](https://youtu.be/bvw3M4USr84)
+
 # Chatterbox TTS for Oobabooga
 
 Read chat replies aloud with separate voices for narration and dialogue.
