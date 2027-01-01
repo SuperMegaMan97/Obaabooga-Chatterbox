@@ -4,7 +4,7 @@
   </a>
 </div>
 
-# Chatterbox TTS for Oobabooga
+# Chatterbox TTS for Oobabooga v1.1
 
 Read chat replies aloud with separate voices for narration and dialogue.
 
@@ -18,15 +18,34 @@ Read chat replies aloud with separate voices for narration and dialogue.
   </a>
 </div>
 
-## Feature Overlook
+## Install
 
-- No Bloat. If not connected then it doesn't interfere with your chat.
-- Streamline UI. Behind-the-scenes the extension handles the 'extra settings'; leaving the important ones for user adjustment.
-- Auto generation option.
-- Emoji SFX handling. A 😁 will cause a chuckle or giggle, 😄 will cause a laugh, 🥲 will cause a sniff, etc.
-    (Not just limited to basic faces)
-- UI buttons within chat for generating (play button), skipping, or stopping generations.
+From your Oobabooga folder, run
 
-## Behind the scenes automation
+```sh
+git clone https://github.com/SuperMegaMan97/Obaabooga-Chatterbox.git user_data/extensions/Obaabooga-Chatterbox
+```
 
-Currently, the only automatic functions are setting the chunk-size and setting the language according to model. Sometime in the future, we'll do the same for temperature and perhaps top-p as well. (Experimenting)
+Restart Oobabooga and enable the extension in the Session tab. Start your Chatterbox API and check the connection in the Chatterbox TTS panel.
+
+## Voices
+
+Choose a character in Oobabooga, then select the Narrator voice for narration and the Speaker voice for quoted dialogue. Each selected character gets an entry in `settings.json`. Changing either voice saves that choice immediately. Switching back restores both voices. Keep your existing `settings.json` when updating. New characters use the global defaults (`Narrator.wav` and `Speaker.wav`).
+
+## Features
+
+- Turn on Auto Generate to read new replies aloud.
+- Play, skip, or stop audio from chat.
+- Enable Emoji SFX for sounds like chuckles 😁 and laughter 😄 on supported models. Adjacent emojis with the same sound play once.
+- When disconnected, the extension leaves chat alone.
+
+## Automatic model settings
+
+The extension checks the API before each job. Top P and Top K use the server defaults. Turbo and Nano use English automatically, while Multilingual uses the server-selected language. The temperatures below are sent to the API, but Unified API V3 currently uses the model's sampling defaults.
+
+| Model | Temperature | Chunk limit (characters) | Language |
+| --- | ---: | ---: | --- |
+| Multilingual | 0.8 | 200 (100 for Japanese or Chinese) | API language |
+| Turbo | 0.95 | 300 | English |
+| Nano | 1.25 | 250 | English |
+| Unknown or legacy | 1.2 | 250 | English |

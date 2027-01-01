@@ -13,6 +13,7 @@ from functools import wraps
 from pathlib import Path
 from urllib.parse import quote
 import threading
+import time
 import tempfile
 import wave
 from typing import Any
@@ -46,7 +47,9 @@ _AUDIO_CACHE: OrderedDict[str, bytes] = OrderedDict()
 _MAX_CACHE = 64
 _MAX_CACHE_BYTES = 64 * 1024 * 1024
 _MAX_CHUNK_CHARS = 250
-_TEMPERATURE = 1.2
+_TEMPERATURES = {"multilingual": 0.8, "turbo": 0.95, "nano": 1.25}
+_VOICE_DEFAULTS = {"narrator_ref_audio": "Narrator.wav", "quotes_ref_audio": "Speaker.wav"}
+_reference_files = []
 _EXAGGERATION = 1.5
 _SETTINGS_LOCK = threading.Lock()
 
@@ -61,8 +64,8 @@ EMOJI_SFX_GROUPS = {
     "groan": "😬 😑 🙄 😵‍💫 😩 😫 😣 😖 😤 😠 😡 🤬 😾 🤦 🤦‍♀️ 🤦‍♂️ 🙇 🙇‍♀️ 🙇‍♂️ 🥵 🥶 💢 🫨",
     "sniff": "😥 😿 🤧 🥺 😢 😭 🥹 💧 💦 💔 🫂 🥲",
     "gasp": "😳 😶 🫢 🫣 😯 😵 🙀 😰 😮 😲 😱 😨 😧 😦 🤯 🤩 😍 🎉 🎊 💥 ⚡ 🔥 👀 ❗ ‼️ ⁉️ ❓",
-    "chuckle": "🤭 😅 ✨ 💕 💖 💗 💓 💞 💝 💘 💟 💌 ❤ 🩷 🩵 💙 💜 💚 💛 🧡 🤍 🤎 🖤 🩶 💋 😘 😚 😙 😗 🥰 😊 ☺️ 🙂 😉 😏 😋 😛 😜 🤪 🫶 🫰 🤗 😇 😻 😽 🐱 🐈 🐈‍⬛ 🐾 🦊 🐰 🐇 🧸 🎀 🌸 🌷 🌹 🌺 🌻 🌼 💐 🪻 🍓 🍒 🧁 🍬 🍭 🍫 ☕ 🫖 👑 💎 🪄 🦄 🧚 🧚‍♀️ 🧚‍♂️ 🪷 🌈 ⭐ 🌟 💫 🥳 👋 🙌 🤝 👍 🥂 🍷 🎶 🎵 🎼 😈 😼 💃 🕺 👯 👯‍♀️ 👯‍♂️ 🙈 🙉 🐻 🐶 🦋 🐣 🐥 🐹 🐼 🐨 🐬 🦢 🦌 🐿️ 🐝 🐞 🐙 🧜‍♀️ 🧜‍♂️ 🧝‍♀️ 🧝‍♂️ ♥",
-    "laugh": "😂 🤣 😆 😹 😄 😁 😀 😃 🤡 😝 😸 💀 ☠️",
+    "chuckle": "🤭 😅 😁 ✨ 💕 💖 💗 💓 💞 💝 💘 💟 💌 ❤ 🩷 🩵 💙 💜 💚 💛 🧡 🤍 🤎 🖤 🩶 💋 😘 😚 😙 😗 🥰 😊 ☺️ 🙂 😉 😏 😋 😛 😜 🤪 🫶 🫰 🤗 😇 😻 😽 🐱 🐈 🐈‍⬛ 🐾 🦊 🐰 🐇 🧸 🎀 🌸 🌷 🌹 🌺 🌻 🌼 💐 🪻 🍓 🍒 🧁 🍬 🍭 🍫 ☕ 🫖 👑 💎 🪄 🦄 🧚 🧚‍♀️ 🧚‍♂️ 🪷 🌈 ⭐ 🌟 💫 🥳 👋 🙌 🤝 👍 🥂 🍷 🎶 🎵 🎼 😈 😼 💃 🕺 👯 👯‍♀️ 👯‍♂️ 🙈 🙉 🐻 🐶 🦋 🐣 🐥 🐹 🐼 🐨 🐬 🦢 🦌 🐿️ 🐝 🐞 🐙 🧜‍♀️ 🧜‍♂️ 🧝‍♀️ 🧝‍♂️ ♥",
+    "laugh": "😂 🤣 😆 😹 😄 😀 😃 🤡 😝 😸 💀 ☠️",
 }
 
 _EMOJI_BASE = (r"[\U0001F000-\U0001FAFF\u2600-\u27BF\u231A-\u231B\u23E9-\u23F3"
@@ -92,6 +95,14 @@ _SFX_TAG_RE = re.compile(
 )
 
 
+_REPEATED_SFX_RE = re.compile(r"(" + _SFX_TAG_RE.pattern + r")(?:\s*\1)+", re.IGNORECASE)
+
+
+def _dedupe_sfx(text):
+    # A run of equivalent emoji (or tags) should make one sound.
+    return _REPEATED_SFX_RE.sub(r"\1", text)
+
+
 def _replace_emoji(text, enabled):
     def replace(match):
         effect = EMOJI_SFX.get(_emoji_key(match.group())) if enabled else None
@@ -104,8 +115,8 @@ def _default_settings() -> dict[str, Any]:
         "enabled": False,
         "emoji_sfx": True,
         "api_url": "http://127.0.0.1:7000",
-        "narrator_ref_audio": None,
-        "quotes_ref_audio": None,
+        **_VOICE_DEFAULTS,
+        "characters": {},
         "playback_speed": 1.25,
     }
 
@@ -121,6 +132,8 @@ def _load_saved_settings() -> dict[str, Any]:
             base.update({k: loaded[k] for k in base if k in loaded})
     except Exception as exc:
         print(f"[Chatterbox] Failed to load settings.json: {exc}")
+    if not isinstance(base["characters"], dict):
+        base["characters"] = {}
     base["playback_speed"] = _playback_speed(base["playback_speed"])
     return base
 
@@ -143,6 +156,70 @@ def _save_settings(params: dict[str, Any]) -> None:
                 temp.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+def _character_key(character):
+    if isinstance(character, str) and character.strip().lower() not in ("", "none"):
+        return character
+    return None
+
+
+def _state_character(state=None):
+    # Prefer the actual character card ID supplied by Oobabooga, even if its
+    # displayed name (name2) differs. Older integrations may use "character".
+    for source in (state, getattr(shared, "persistent_interface_state", None),
+                   getattr(shared, "settings", None)):
+        if isinstance(source, dict):
+            for key in ("character_menu", "character"):
+                if source.get(key) is not None:
+                    return source[key]
+    return None
+
+
+def _voices(params, character):
+    character = _character_key(character)
+    saved = params["characters"].get(character)
+    if not isinstance(saved, dict):
+        saved = {}
+    voices = {}
+    for key, default in _VOICE_DEFAULTS.items():
+        value = saved.get(key) or params.get(key) or default
+        if value == default and value not in _reference_files:
+            stem = Path(default).stem.casefold()
+            value = next((f for f in _reference_files if Path(f).stem.casefold() == stem), default)
+        voices[key] = value
+    return voices
+
+
+def _remember_character(character):
+    """Called under the settings lock. Create a profile on first selection."""
+    params = shared.chatterbox_params
+    key = _character_key(character)
+    voices = _voices(params, key)
+    if key and params["characters"].get(key) != voices:
+        params["characters"][key] = voices
+        _save_settings(params)
+    return voices
+
+
+def _save_voice(character, role, value):
+    with _SETTINGS_LOCK:
+        params = shared.chatterbox_params
+        key = _character_key(character)
+        voices = _voices(params, key)
+        voices[role] = value
+        if key:
+            params["characters"][key] = voices
+        else:
+            params.update(voices)
+        _save_settings(params)
+
+
+def _job_params(character):
+    params = dict(shared.chatterbox_params)
+    params.update(_voices(params, character))
+    del params["characters"]
+    return params
 
 
 def _normalize_url(api_url: str) -> str:
@@ -176,15 +253,20 @@ def _detect_api_model_language(api_url: str) -> tuple[str, str]:
         data = resp.json()
         if not isinstance(data, dict):
             return "unknown", "en"
-        model = data.get("model")
-        model = model.strip().lower() if isinstance(model, str) else "unknown"
-        model = model or "unknown"
+        model = "unknown"
+        for label in (data.get("model"), data.get("name")):
+            words = re.findall(r"[a-z]+", str(label or "").lower())
+            model = next((m for m in ("multilingual", "nano", "turbo") if m in words), "unknown")
+            if model != "unknown":
+                break
         language = data.get("language")
         if model == "multilingual" and isinstance(language, str):
             language = language.strip().lower()
             if re.fullmatch(r"[a-z]{2}", language):
                 return model, language
         return model, "en"
+    except requests.exceptions.ConnectionError as exc:
+        raise ConnectionUnavailable() from exc
     except Exception:
         # Older APIs may not expose GET /. Keep them usable in English.
         return "unknown", "en"
@@ -267,7 +349,7 @@ def _strip_reasoning(text: str) -> str:
 def _clean_spoken(text: str, emoji_sfx=True) -> str:
     cleaned = CLEANUP_RE.sub("", _replace_emoji(text or "", emoji_sfx))
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned
+    return _dedupe_sfx(cleaned)
 
 
 def _extract_ordered_chunks(
@@ -296,7 +378,7 @@ def _extract_ordered_chunks(
         # than synthesizing an extra isolated clip. Preserve chronological order.
         if (role == "quotes" and chunks and chunks[-1][0] == "quotes"
                 and (external_sfx or previous_external_sfx)):
-            chunks[-1] = ("quotes", chunks[-1][1] + " " + spoken)
+            chunks[-1] = ("quotes", _dedupe_sfx(chunks[-1][1] + " " + spoken))
         else:
             chunks.append((role, spoken))
         previous_external_sfx = external_sfx
@@ -348,25 +430,28 @@ def _synthesize_audio(
     api_url: str,
     reference_audio: str,
     seed: int,
-    language: str = "en",
+    language: str | None,
+    temperature: float,
 ) -> bytes:
     base = _normalize_url(api_url)
     payload = {
         "text": spoken_text,
         "voice_mode": "clone",
-        "language": language,
         "reference_audio_filename": reference_audio,
-        "temperature": _TEMPERATURE,
+        "temperature": temperature,
         "exaggeration": _EXAGGERATION,
         "seed": int(seed),
         "split_text": False,
         "output_format": "wav",
     }
+    if language is not None:
+        payload["language"] = language
     try:
         resp = requests.post(f"{base}/tts", json=payload, timeout=120)
         resp.raise_for_status()
         return resp.content
-    except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as exc:
+    except (requests.exceptions.ConnectionError, requests.exceptions.Timeout,
+            requests.exceptions.ChunkedEncodingError) as exc:
         raise ConnectionUnavailable(str(exc)) from exc
     except requests.exceptions.HTTPError as exc:
         if exc.response is not None and exc.response.status_code in (502, 503, 504):
@@ -442,6 +527,7 @@ _CONNECTED = False
 _CONNECTION_URL = None
 _CONNECTION_REVISION = 0
 _JOB_SEQUENCE = 0
+_NEXT_CHECK = 0.0
 
 
 def _discard(job):
@@ -458,9 +544,10 @@ def _cancel_active(auto_only=False):
     if _CURRENT and (not auto_only or not _CURRENT["manual"]) and _RESULTS.get(_CURRENT["id"],{}).get("status")=="generating":
         _discard(_CURRENT)
 def _set_connection(url,connected,error=""):
-    global _CONNECTED,_CONNECTION_URL,_CONNECTION_REVISION
+    global _CONNECTED, _CONNECTION_URL, _CONNECTION_REVISION, _NEXT_CHECK
     with _QUEUE_LOCK:
         url=_normalize_url(url)
+        _NEXT_CHECK = time.monotonic() + 15
         if connected and _CONNECTED and _CONNECTION_URL==url: return True
         _CONNECTION_REVISION+=1
         _CONNECTED,_CONNECTION_URL=bool(connected),url
@@ -469,11 +556,27 @@ def _set_connection(url,connected,error=""):
         return _CONNECTED
 def _connection_ok(url):
     with _QUEUE_LOCK: return _CONNECTED and _CONNECTION_URL==_normalize_url(url)
-def _disconnect_job(job):
-    global _CONNECTED
-    if job["connection_revision"]!=_CONNECTION_REVISION or job["cancel"].is_set(): return
-    _CONNECTED=False
-    _cancel_waiting()
+
+
+def _check_idle_connection():
+    """Probe only while connected and idle. Never hold the queue lock during I/O."""
+    global _NEXT_CHECK
+    with _QUEUE_LOCK:
+        now = time.monotonic()
+        if not _CONNECTED or _CURRENT or _JOBS or now < _NEXT_CHECK:
+            return
+        deadline = _NEXT_CHECK = now + 15
+        url = _CONNECTION_URL
+    try:
+        # A 404 or 405 still means a legacy server answered.
+        response = requests.head(f"{url}/", timeout=2)
+        if response.status_code not in (502, 503, 504):
+            return
+    except requests.exceptions.RequestException:
+        pass
+    with _QUEUE_LOCK:
+        if _CONNECTED and _NEXT_CHECK == deadline and not _CURRENT and not _JOBS:
+            _set_connection(url, False)
 
 
 def _audio_dir():
@@ -572,10 +675,14 @@ def _worker_loop():
                         _update_result(job, "error", str(exc))
                     else:
                         _update_result(job, "ready", url=url)
+        except ConnectionUnavailable:
+            with _QUEUE_LOCK:
+                if job["connection_revision"] == _CONNECTION_REVISION and not job["cancel"].is_set():
+                    _set_connection(job["params"]["api_url"], False)
+                else:
+                    _discard(job)
         except Exception as exc:
             with _QUEUE_LOCK:
-                if isinstance(exc, ConnectionUnavailable):
-                    _disconnect_job(job)
                 if job["cancel"].is_set():
                     _update_result(job, "cancelled")
                 else:
@@ -698,6 +805,13 @@ def _split_speech_chunk(text, max_chars=_MAX_CHUNK_CHARS, language="en"):
                 cut = text.rfind(" ", 0, max_chars + 1)
             if cut <= 0:
                 cut = max_chars
+        # Never split an event token such as [clear throat] into spoken words.
+        for tag in _SFX_TAG_RE.finditer(text):
+            if tag.start() < cut < tag.end():
+                cut = tag.start() or tag.end()
+                break
+            if tag.start() >= cut:
+                break
         yield text[:cut].strip()
         text = text[cut:].lstrip()
     if text:
@@ -728,11 +842,14 @@ def _render_speech(chunks,params,*,cancelled=lambda:False):
             raise ValueError(f"Select a {role} reference voice first.")
         for part in _split_speech_chunk(chunk, max_chars, language):
             if parts and parts[-1][1]==ref and len(parts[-1][0])+1+len(part)<=max_chars:
-                parts[-1]=(parts[-1][0]+" "+part,ref)
+                parts[-1]=(_dedupe_sfx(parts[-1][0]+" "+part),ref)
             else:parts.append((part,ref))
     if not parts or cancelled():
         return b""
-    options = (_TEMPERATURE, _EXAGGERATION, -1, model, language, max_chars)
+    # Turbo and Nano are English-only; their API does not need a language.
+    request_language = None if model in ("turbo", "nano") else language
+    temperature = _TEMPERATURES.get(model, 1.2)  # Preserve legacy API behavior.
+    options = (temperature, _EXAGGERATION, -1, model, language, max_chars)
     key = hashlib.sha256(json.dumps([api_url, parts, options]).encode()).hexdigest()
     wav = _AUDIO_CACHE.get(key)
     if wav is not None:
@@ -742,7 +859,7 @@ def _render_speech(chunks,params,*,cancelled=lambda:False):
         for chunk, ref in parts:
             if cancelled():
                 return b""
-            chunks_wav.append(_synthesize_audio(chunk, api_url, ref, -1, language))
+            chunks_wav.append(_synthesize_audio(chunk, api_url, ref, -1, request_language, temperature))
         if cancelled():
             return b""
         wav = _stitch_wav_chunks(chunks_wav)
@@ -777,7 +894,7 @@ def _queue_reply(string,state,speaker=""):
     if not isinstance(string,str) or not _eligible(state,True) or JOB_MARKER_RE.search(html.unescape(string)) or ESCAPED_JOB_RE.search(string):
         return string
     with _SETTINGS_LOCK:
-        params=dict(getattr(shared,"chatterbox_params",{}))
+        params = _job_params(_state_character(state))
         if not params.get("enabled") or not _connection_ok(params.get("api_url")): return string
         chunks=_prepare_chunks(string,params)
         if not chunks: return string
@@ -857,7 +974,7 @@ def setup():
     wrapped._chatterbox_controls=True
     chat.chat_html_wrapper=wrapped
 
-def _message_action(payload,history=None):
+def _message_action(payload, history=None, character=None):
     try:request=json.loads(payload)
     except (ValueError,TypeError):return
     if not isinstance(request,dict):return
@@ -866,9 +983,11 @@ def _message_action(payload,history=None):
     if not isinstance(job_id,str) or not re.fullmatch(r"[0-9a-f]{32}",job_id):return
     if action=="skip":_skip_job(job_id);return
     if action!="play" or not isinstance(history,dict):return
+    character = character if character is not None else _state_character(history)
     history=history.get("history",history)
     if not isinstance(history,dict):return
-    params=dict(getattr(shared,"chatterbox_params",{}))
+    with _SETTINGS_LOCK:
+        params = _job_params(character)
     if not _connection_ok(params.get("api_url")):return
     for index,row in enumerate(history.get("visible") or []):
         if not isinstance(row,(list,tuple)) or len(row)<2:continue
@@ -1099,11 +1218,19 @@ def ui():
     params=_load_saved_settings()
     connected,initial_refs,error=_fetch_reference_files(params["api_url"])
     _set_connection(params["api_url"],connected,error)
-    def choices(files,value):return list(dict.fromkeys(([value] if value else [])+files))
-    for role in ("narrator","quotes"):
-        key=role+"_ref_audio";params[key]=params[key] or next(iter(initial_refs),None)
-    shared.chatterbox_params=params
-    _save_settings(params)
+    _reference_files[:] = initial_refs
+    shared.chatterbox_params = params
+    character_menu = shared.gradio.get("character_menu")
+    if character_menu is None:
+        character_menu = shared.gradio.get("character")
+    character_inputs = [character_menu] if character_menu is not None else []
+    initial_character = getattr(character_menu, "value", None)
+    with _SETTINGS_LOCK:
+        initial_voices = _remember_character(initial_character if initial_character is not None else _state_character())
+
+    def choices(value):
+        return list(dict.fromkeys([value, *_reference_files]))
+
     queue_state=gr.HTML(_queue_snapshot()[0],elem_id="cb-queue-state")
     poll_btn=gr.Button("Refresh queue",elem_id="cb-queue-poll")
     action_payload=gr.Textbox(value="",elem_id="cb-action-payload")
@@ -1111,6 +1238,8 @@ def ui():
     history=shared.gradio.get("history")
     if history is None:history=shared.gradio.get("interface_state")
     inputs=[action_payload]+([history] if history is not None else [])
+    if history is not None:
+        inputs.extend(character_inputs)
     action_btn.click(fn=_message_action,inputs=inputs,outputs=[],queue=False,show_progress="hidden",
         js="(...args) => [JSON.stringify(window.__chatterboxAction||{}), ...args.slice(1)]")
     with gr.Accordion("Chatterbox TTS",open=False):
@@ -1121,26 +1250,49 @@ def ui():
             api_url=gr.Textbox(label="Chatterbox API URL",value=params["api_url"])
             refresh_btn=gr.Button(_connection_label(connected),elem_id="cb-refresh-connection",elem_classes=_connection_classes(connected))
         with gr.Row():
-            narrator_ref_audio,quotes_ref_audio=(gr.Dropdown(label=role.title()+" voice",
-                choices=choices(initial_refs,params[role+"_ref_audio"]),value=params[role+"_ref_audio"],allow_custom_value=True)
-                for role in ("narrator","quotes"))
+            voice_controls = [
+                gr.Dropdown(label=label, choices=choices(value), value=value, allow_custom_value=True)
+                for label, value in zip(("Narrator voice", "Speaker voice"), initial_voices.values())
+            ]
         playback_speed=gr.Slider(minimum=0.5,maximum=2.0,step=0.05,label="Playback speed",value=params["playback_speed"])
         previous=[None,None]
         def poll_queue():
+            _check_idle_connection()
             markup,online=_queue_snapshot()
             result=[gr.skip() if previous[0]==markup else markup,
                     gr.skip() if previous[1]==online else _connection_update(online)]
             previous[:]=[markup,online]
             return result
         poll_btn.click(fn=poll_queue,inputs=[],outputs=[queue_state,refresh_btn],queue=False,show_progress="hidden",trigger_mode="always_last")
-        def sync_settings(emoji,url,n_ref,q_ref,speed):
+
+        def sync_settings(emoji, url, speed):
             with _SETTINGS_LOCK:
-                old_url=shared.chatterbox_params.get("api_url")
-                shared.chatterbox_params=dict(shared.chatterbox_params,emoji_sfx=bool(emoji),api_url=url,
-                    narrator_ref_audio=n_ref,quotes_ref_audio=q_ref,playback_speed=_playback_speed(speed))
+                old_url = shared.chatterbox_params["api_url"]
+                shared.chatterbox_params = dict(shared.chatterbox_params, emoji_sfx=bool(emoji),
+                                                 api_url=url, playback_speed=_playback_speed(speed))
                 _save_settings(shared.chatterbox_params)
-                if _normalize_url(old_url)!=_normalize_url(url):_set_connection(url,False)
-        def refresh_connection(url,cur_n_ref,cur_q_ref):
+                if _normalize_url(old_url) != _normalize_url(url):
+                    _set_connection(url, False)
+
+        def load_voices(character=None):
+            with _SETTINGS_LOCK:
+                voices = _remember_character(character if character is not None else _state_character())
+            return [gr.update(choices=choices(value), value=value) for value in voices.values()]
+
+        def save_narrator(value, character=None):
+            _save_voice(character if character is not None else _state_character(), "narrator_ref_audio", value)
+
+        def save_speaker(value, character=None):
+            _save_voice(character if character is not None else _state_character(), "quotes_ref_audio", value)
+
+        for control, save in zip(voice_controls, (save_narrator, save_speaker)):
+            control.input(fn=save, inputs=[control] + character_inputs, outputs=[],
+                          queue=False, show_progress="hidden")
+        if character_menu is not None:
+            character_menu.change(fn=load_voices, inputs=character_inputs, outputs=voice_controls,
+                                  queue=False, show_progress="hidden", trigger_mode="always_last")
+
+        def refresh_connection(url):
             with _SETTINGS_LOCK:
                 if _normalize_url(shared.chatterbox_params.get("api_url"))!=_normalize_url(url):
                     shared.chatterbox_params=dict(shared.chatterbox_params,api_url=url)
@@ -1148,13 +1300,18 @@ def ui():
                     _set_connection(url,False)
             online,files,error=_fetch_reference_files(url)
             with _SETTINGS_LOCK:
-                if _normalize_url(shared.chatterbox_params.get("api_url"))!=_normalize_url(url):return gr.skip(),gr.skip(),gr.skip()
+                if _normalize_url(shared.chatterbox_params["api_url"]) != _normalize_url(url):
+                    return gr.skip()
                 _set_connection(url,online,error)
-            n_val=cur_n_ref if cur_n_ref in files else (files[0] if files else cur_n_ref)
-            q_val=cur_q_ref if cur_q_ref in files else (files[0] if files else cur_q_ref)
-            return gr.update(choices=choices(files,n_val),value=n_val),gr.update(choices=choices(files,q_val),value=q_val),_connection_update(online)
-        refresh_btn.click(fn=refresh_connection,inputs=[api_url,narrator_ref_audio,quotes_ref_audio],
-            outputs=[narrator_ref_audio,quotes_ref_audio,refresh_btn],queue=False,show_progress="hidden")
+                if online:
+                    _reference_files[:] = files
+                previous[1] = online
+                return _connection_update(online)
+
+        refresh_btn.click(fn=refresh_connection, inputs=[api_url], outputs=[refresh_btn],
+                          queue=False, show_progress="hidden").then(
+            fn=load_voices, inputs=character_inputs, outputs=voice_controls, queue=False, show_progress="hidden"
+        )
         enabled.input(fn=_set_auto_tts,inputs=[enabled],outputs=[],queue=False,trigger_mode="always_last")
-        all_inputs=[emoji_sfx,api_url,narrator_ref_audio,quotes_ref_audio,playback_speed]
+        all_inputs = [emoji_sfx, api_url, playback_speed]
         for comp in all_inputs:comp.change(fn=sync_settings,inputs=all_inputs,outputs=[],queue=False)
