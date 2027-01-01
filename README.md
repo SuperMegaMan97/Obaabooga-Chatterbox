@@ -18,26 +18,15 @@ Read chat replies aloud with separate voices for narration and dialogue.
   </a>
 </div>
 
-## What's included
+## Feature Overlook
 
-Each release includes royalty-free voices and installers for **Windows and Linux**. The installer sets up Chatterbox and creates the local API server that connects it to Oobabooga.
+- No Bloat. If not connected then it doesn't interfere with your chat.
+- Streamline UI. Behind-the-scenes the extension handles the 'extra settings'; leaving the important ones for user adjustment.
+- Auto generation option.
+- Emoji SFX handling. A 😁 will cause a chuckle or giggle, 😄 will cause a laugh, 🥲 will cause a sniff, etc.
+    (Not just limited to basic faces)
+- UI buttons within chat for generating (play button), skipping, or stopping generations.
 
-Start the server with `run.bat` on Windows or `./run.sh` on Linux. Choose **Nano**, **Turbo**, or **Multilingual** and select CPU or NVIDIA GPU. The extension connects to `http://127.0.0.1:7000` by default.
+## Behind the scenes automation
 
-## How speech generation works
-
-- **Language** — The extension checks the active model before each reply. For Multilingual, it uses the language you selected at startup. Otherwise, it defaults to English. The reply must already be in the selected language.
-- **Random seed** — The extension always sends `-1`, so the server leaves the seed unset. The same line can sound different each time it's generated.
-- **Temperature, Top P and Top K** — The bundled server uses each model's default settings. The extension sends a temperature of `1.2`, but the server ignores it.
-
-## Automatic chunking
-
-The extension splits long replies into smaller sections, then joins the audio for playback. It prefers natural breaks, including Japanese and Chinese punctuation.
-
-| Active model | Maximum characters per section |
-| --- | ---: |
-| Nano | 250 |
-| Turbo | 300 |
-| Multilingual · Japanese or Chinese | 100 |
-| Multilingual · Other languages | 200 |
-| Unknown model | 250 |
+Currently, the only automatic functions are setting the chunk-size and setting the language according to model. Sometime in the future, we'll do the same for temperature and perhaps top-p as well. (Experimenting)
