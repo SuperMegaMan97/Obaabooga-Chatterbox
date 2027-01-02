@@ -141,15 +141,17 @@ def _playback_speed(value):
     try: return max(0.5, min(2.0, float(value)))
     except (TypeError, ValueError): return 1.25
 
-def _save_settings(params: dict[str, Any]) -> None:
+def _save_settings(params: dict[str, Any]) -> bool:
     temp = None
     try:
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=EXTENSION_DIR, delete=False) as f:
             temp = Path(f.name)
             json.dump(params, f, indent=2, ensure_ascii=False)
         os.replace(temp, SETTINGS_FILE)
+        return True
     except OSError as exc:
         print(f"[Chatterbox] Failed to save settings.json: {exc}")
+        return False
     finally:
         if temp is not None:
             try:
@@ -160,7 +162,9 @@ def _save_settings(params: dict[str, Any]) -> None:
 
 def _character_key(character):
     if isinstance(character, str) and character.strip().lower() not in ("", "none"):
-        return character
+        # Roleplay Simulator uses MOBS/<card ID> for its internal roster.
+        # Chatterbox settings use plain character card IDs (e.g. Ogre).
+        return character[5:] if character.startswith("MOBS/") else character
     return None
 
 
@@ -183,7 +187,7 @@ def _voices(params, character):
         saved = {}
     voices = {}
     for key, default in _VOICE_DEFAULTS.items():
-        value = saved.get(key) or params.get(key) or default
+        value = next((v for v in (saved.get(key),params.get(key),default) if isinstance(v,str) and v.strip()),default)
         if value == default and value not in _reference_files:
             stem = Path(default).stem.casefold()
             value = next((f for f in _reference_files if Path(f).stem.casefold() == stem), default)
@@ -202,17 +206,49 @@ def _remember_character(character):
     return voices
 
 
+def _save_voice_locked(character, role, value):
+    # Both UIs use the same atomic writer and live settings. Do not publish a
+    # change in memory if writing settings.json failed.
+    params = shared.chatterbox_params
+    key = _character_key(character)
+    voices = _voices(params, key)
+    voices[role] = value
+    updated = dict(params)
+    if key:
+        updated["characters"] = dict(params["characters"])
+        saved = updated["characters"].get(key)
+        updated["characters"][key] = {**(saved if isinstance(saved,dict) else {}), **voices}
+    else:
+        updated.update(voices)
+    if not _save_settings(updated):
+        return False
+    shared.chatterbox_params = updated
+    return True
+
+
 def _save_voice(character, role, value):
     with _SETTINGS_LOCK:
-        params = shared.chatterbox_params
-        key = _character_key(character)
-        voices = _voices(params, key)
-        voices[role] = value
-        if key:
-            params["characters"][key] = voices
-        else:
-            params.update(voices)
-        _save_settings(params)
+        return _save_voice_locked(character, role, value)
+
+
+def _roster_voice_snapshot(characters):
+    """Public, optional Roleplay Simulator bridge. Never probes the API."""
+    with _SETTINGS_LOCK:
+        params = getattr(shared,"chatterbox_params",None)
+        if not params or not _connection_ok(params.get("api_url")):
+            return None
+        return {"voices":list(dict.fromkeys(v for v in _reference_files if isinstance(v,str) and v)),
+                "speakers":{name:_voices(params,name)["quotes_ref_audio"] for name in characters}}
+
+
+def _save_roster_voice(character, value):
+    with _SETTINGS_LOCK:
+        params = getattr(shared,"chatterbox_params",None)
+        if not params or not _connection_ok(params.get("api_url")) or not _character_key(character):
+            return False
+        if not isinstance(value,str) or not value or value not in _reference_files:
+            return False
+        return _save_voice_locked(character,"quotes_ref_audio",value)
 
 
 def _job_params(character):
@@ -239,7 +275,7 @@ def _fetch_reference_files(api_url: str):
         data = resp.json()
         if not isinstance(data, list):
             raise ValueError("Unexpected voice list response")
-        return True, data, ""
+        return True, [value for value in data if isinstance(value,str) and value], ""
     except Exception as exc:
         return False, [], str(exc)[:250]
 
@@ -355,6 +391,7 @@ def _clean_spoken(text: str, emoji_sfx=True) -> str:
 def _extract_ordered_chunks(
     text: str,
     emoji_sfx: bool = True,
+    narrator_only: bool = False,
 ) -> list[tuple[str, str]] | None:
     working = _strip_existing_players(html.unescape(text or ""))
     working = CODE_BLOCK_RE.sub("\n", working)
@@ -362,6 +399,12 @@ def _extract_ordered_chunks(
     working = _strip_reasoning(working)
     # Normalize markdown emphasis around quotes, e.g. *"Hello"* -> "Hello"
     working = re.sub(r'[*_~]+("[^"]+"|“[^”]+”)[*_~]+', r"\1", working)
+
+    if narrator_only:
+        # Resolved combat prose is explicitly narration, even if the model
+        # happens to include a stray quotation mark or emoji effect.
+        spoken = _clean_spoken(ANY_QUOTE_RE.sub("",working),emoji_sfx)
+        return [("narrator",spoken)] if spoken else []
 
     # Wait until quotes are balanced so mid-stream partial quotes aren't misread
     if len(ANY_QUOTE_RE.findall(working)) % 2 != 0:
@@ -768,9 +811,65 @@ def history_modifier(history, state=None):
     return dict(history, visible=visible)
 
 
-def _prepare_chunks(text, params):
+def _prepare_chunks(text, params, *, narrator_only=False):
     text = re.sub(r"(?:^|\n)[ \t]*(?:\*\*|__)?[ \t]*Phase(?:[ \t]+\d+)?[ \t]+(?:continues|complete|completed|in progress)(?:[.!…]*)(?:\*\*|__)?[ \t\r\n]*\Z", "", _strip_existing_players(text), flags=re.I)
-    return _extract_ordered_chunks(text, params.get("emoji_sfx", True))
+    return _extract_ordered_chunks(text, params.get("emoji_sfx", True),narrator_only)
+
+
+def _voice_sections(text, layout):
+    """Recover speaker ranges only if they still match this exact message."""
+    if not isinstance(layout,dict) or layout.get("version")!=1:
+        return None
+    body=_strip_existing_players(html.unescape(text))
+    if hashlib.sha256(body.encode("utf-8")).hexdigest()!=layout.get("sha256"):
+        return None
+    sections=layout.get("sections")
+    if not isinstance(sections,list) or not sections:
+        return None
+    cursor=0
+    result=[]
+    for index, section in enumerate(sections):
+        if not isinstance(section,(list,tuple)) or len(section)!=2:
+            return None
+        actor,length=section
+        if (actor is not None and (not isinstance(actor,str) or not actor)) or type(length) is not int or length<=0:
+            return None
+        end=cursor+length
+        if end>len(body):
+            return None
+        result.append((actor,body[cursor:end]))
+        if index<len(sections)-1:
+            if body[end:end+2]!="\n\n": return None
+            end+=2
+        cursor=end
+    return result if cursor==len(body) else None
+
+
+def _prepare_voice_chunks(text,params,speaker="",layout=None):
+    """Resolve all reference filenames at enqueue time, in speech order.
+
+    Narration uses the scene owner's narrator. Quoted dialogue and emoji
+    effects use the actor that authored that section. Legacy/edited messages
+    fall back to their recorded primary speaker, or the owning character.
+    Called under the settings lock.
+    """
+    sections=_voice_sections(text,layout)
+    if sections is None:
+        sections=[(speaker or "",text)]
+    else:
+        # The original parser expects the visible (HTML-escaped) chat form.
+        sections=[(actor,html.escape(part)) for actor,part in sections]
+    chunks=[]
+    narrator=params["narrator_ref_audio"]
+    for actor,part in sections:
+        parsed=_prepare_chunks(part,params,narrator_only=actor is None)
+        if parsed is None:
+            return None
+        speaker_ref=_voices(shared.chatterbox_params,actor)["quotes_ref_audio"] if actor else params["quotes_ref_audio"]
+        for role,spoken in parsed:
+            ref=speaker_ref if actor is not None and role=="quotes" else narrator
+            chunks.append((ref,spoken))
+    return chunks
 
 
 def _chunk_limit(model, language):
@@ -830,16 +929,16 @@ def _render_speech(chunks,params,*,cancelled=lambda:False):
         return b""
     max_chars = _chunk_limit(model, language)
     parts = []
-    for role, chunk in chunks:
+    for ref, chunk in chunks:
         if model == "multilingual":
             # The Multilingual model does not have Turbo/Nano's native SFX.
             chunk = _SFX_TAG_RE.sub(" ", chunk)
             chunk = re.sub(r"\s+", " ", chunk).strip()
             if not any(c.isalnum() for c in chunk):
                 continue
-        ref = (params.get(role + "_ref_audio") or "").strip()
+        ref = (ref or "").strip()
         if not ref:
-            raise ValueError(f"Select a {role} reference voice first.")
+            raise ValueError("Select a reference voice first.")
         for part in _split_speech_chunk(chunk, max_chars, language):
             if parts and parts[-1][1]==ref and len(parts[-1][0])+1+len(part)<=max_chars:
                 parts[-1]=(_dedupe_sfx(parts[-1][0]+" "+part),ref)
@@ -890,13 +989,13 @@ def _eligible(state, is_chat):
     return not getattr(shared, "stop_everything", False)
 
 
-def _queue_reply(string,state,speaker=""):
+def _queue_reply(string,state,speaker="",layout=None):
     if not isinstance(string,str) or not _eligible(state,True) or JOB_MARKER_RE.search(html.unescape(string)) or ESCAPED_JOB_RE.search(string):
         return string
     with _SETTINGS_LOCK:
         params = _job_params(_state_character(state))
         if not params.get("enabled") or not _connection_ok(params.get("api_url")): return string
-        chunks=_prepare_chunks(string,params)
+        chunks=_prepare_voice_chunks(string,params,speaker,layout)
         if not chunks: return string
         job_id=_enqueue(chunks,params)
     return string+"\n\n"+_marker(job_id,speaker) if job_id else string
@@ -909,9 +1008,19 @@ def _finish_pretty_turn(turn, history, state):
         return history
     # Use the final, cleaned response only. Attach the ID to VISIBLE history,
     # never internal history or the LLM's reasoning/prompt.
-    reply = rows[-1][1]
-    modified = _queue_reply(reply,state,turn.get("roleplay_speaker",""))
-    if modified == reply:
+    original_reply = rows[-1][1]
+    reply = original_reply
+    meta = _message_metadata(history,len(rows)-1)
+    if meta.get("roleplay_voice_pending"):return history
+    if turn.get("replace_reply_audio"):
+        # A user-requested Continue/Regenerate may carry the previous job
+        # marker. The new final text needs its own job and cannot reuse it.
+        for match in JOB_MARKER_RE.finditer(html.unescape(reply)):
+            _skip_job(match.group(1))
+        reply = _strip_existing_players(reply)
+    speaker = turn.get("roleplay_speaker") or meta.get("roleplay_speaker","")
+    modified = _queue_reply(reply,state,speaker,meta.get("roleplay_voice_layout"))
+    if modified == original_reply:
         return history
     visible = list(rows)
     row = list(visible[-1])
@@ -932,13 +1041,18 @@ def output_modifier(string: str, state: dict | None = None, is_chat: bool = Fals
     return _queue_reply(string, state)
 
 
+def _message_metadata(history,index):
+    meta=(history.get("metadata") or {}).get(f"assistant_{index}",{})
+    return meta if isinstance(meta,dict) else {}
+
+
 def _message_job(history,index):
     row=history["visible"][index]
     reply=row[1] if len(row)>1 and isinstance(row[1],str) else ""
     body=_strip_existing_players(reply)
     if not body:return None
-    meta=(history.get("metadata") or {}).get(f"assistant_{index}",{})
-    meta=meta if isinstance(meta,dict) else {}
+    meta=_message_metadata(history,index)
+    if meta.get("roleplay_voice_pending"):return None
     prior=JOB_MARKER_RE.search(reply) or JOB_MARKER_RE.search(html.unescape(reply))
     speaker=(html.unescape(prior.group(2) or "") if prior else "") or meta.get("roleplay_speaker","")
     # Content + message identity: stable across redraw/restart, different after edits.
@@ -963,7 +1077,28 @@ def _message_controls(history,owner=""):
         rows[index]=[row[0],body+"\n\n"+_marker(job_id,speaker or owner,url),*row[2:]]
     return dict(history,visible=rows)
 
+_prepared_for_ui = False
+
+
+def _initialize_connection():
+    # Oobabooga calls setup before building the extension panels. Register the
+    # live bridge here so Roleplay can render its first roster regardless of
+    # extension UI order. The UI also initializes if setup was not called.
+    params = _load_saved_settings()
+    connected, refs, error = _fetch_reference_files(params["api_url"])
+    with _SETTINGS_LOCK:
+        _set_connection(params["api_url"], connected, error)
+        _reference_files[:] = refs
+        shared.chatterbox_params = params
+        shared.chatterbox_roster_bridge = {"snapshot":_roster_voice_snapshot,"save":_save_roster_voice}
+    print(f"[Chatterbox] Roster voice integration v2 loaded: {len(refs)} voices, "
+          f"{'connected' if connected else 'disconnected'} ({__file__})")
+
+
 def setup():
+    global _prepared_for_ui
+    _initialize_connection()
+    _prepared_for_ui = True
     from modules import chat
     original=getattr(chat,"chat_html_wrapper",None)
     if not callable(original) or getattr(original,"_chatterbox_controls",False):return
@@ -986,18 +1121,19 @@ def _message_action(payload, history=None, character=None):
     character = character if character is not None else _state_character(history)
     history=history.get("history",history)
     if not isinstance(history,dict):return
-    with _SETTINGS_LOCK:
-        params = _job_params(character)
-    if not _connection_ok(params.get("api_url")):return
     for index,row in enumerate(history.get("visible") or []):
         if not isinstance(row,(list,tuple)) or len(row)<2:continue
         message=_message_job(history,index)
         if not message or message[0]!=job_id:continue
-        chunks=_prepare_chunks(message[2],params)
-        if chunks:_enqueue(chunks,params,manual=True,job_id=job_id)
-        else:
-            with _QUEUE_LOCK:
-                _update_result(dict(id=job_id,autoplay=False,sequence=0),"error","No speakable text or unmatched quotation marks.")
+        with _SETTINGS_LOCK:
+            params = _job_params(character)
+            if not _connection_ok(params.get("api_url")):return
+            chunks=_prepare_voice_chunks(message[2],params,message[1],_message_metadata(history,index).get("roleplay_voice_layout"))
+            if chunks:
+                _enqueue(chunks,params,manual=True,job_id=job_id)
+                return
+        with _QUEUE_LOCK:
+            _update_result(dict(id=job_id,autoplay=False,sequence=0),"error","No speakable text or unmatched quotation marks.")
         break
 
 def custom_css():
@@ -1215,11 +1351,12 @@ def custom_js():
 
 
 def ui():
-    params=_load_saved_settings()
-    connected,initial_refs,error=_fetch_reference_files(params["api_url"])
-    _set_connection(params["api_url"],connected,error)
-    _reference_files[:] = initial_refs
-    shared.chatterbox_params = params
+    global _prepared_for_ui
+    if not _prepared_for_ui:
+        _initialize_connection()
+    _prepared_for_ui = False
+    params = shared.chatterbox_params
+    connected = _connection_ok(params["api_url"])
     character_menu = shared.gradio.get("character_menu")
     if character_menu is None:
         character_menu = shared.gradio.get("character")
